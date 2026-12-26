@@ -93,7 +93,7 @@ fn sort_typeBstar(
                         panic!();
                     };
 
-                    sssort(T, PAb, i_to_j, 2, n);
+                    sssort(T, PAb, i_to_j, 2);
                 }
                 j = i;
             }
@@ -127,6 +127,9 @@ fn sort_typeBstar(
             SA[(ISAb + SA[i as usize]) as usize] = j;
             i -= 1;
         }
+
+        let (SA_m, rest) = SA.split_at_mut(m as usize);
+        trsort(SA_m, &mut rest[..m as usize]);
 
         i = n - 1;
         j = m;
@@ -283,53 +286,98 @@ pub(super) fn divsufsort(T: &[u8], SA: &mut [i32], openMP: bool) -> i32 {
     0
 }
 
-#[inline]
-fn cmp_suffix_from(T: &[u8], mut a: usize, mut b: usize, n: usize) -> Ordering {
-    if a == b {
-        return Ordering::Equal;
-    }
-    // Bytewise lexicographic compare, bounded by n.
-    while a < n && b < n {
-        match T[a].cmp(&T[b]) {
-            Ordering::Equal => {
-                a += 1;
-                b += 1;
-            }
-            ne => return ne,
+/// Sort the type B* substrings in `slice`. In each group of equal substrings, all but the first are
+/// stored inverted.
+fn sssort(T: &[u8], PA: &[i32], slice: &mut [i32], depth: usize) {
+    // A substring ends two bytes after the start of the next one, and the last one ends with `T`.
+    let substring = |r: i32| {
+        let r = r as usize;
+        let end = PA.get(r + 1).map_or(T.len(), |&next| next as usize + 2);
+        &T[PA[r] as usize + depth..end]
+    };
+
+    // The last suffix is a prefix of any suffix it ties with, so it sorts first.
+    let is_not_last = |r: i32| r as usize + 1 != PA.len();
+
+    let compare = |a: i32, b: i32| {
+        substring(a)
+            .cmp(substring(b))
+            .then_with(|| is_not_last(a).cmp(&is_not_last(b)))
+    };
+
+    slice.sort_unstable_by(|&a, &b| compare(a, b));
+
+    for i in (1..slice.len()).rev() {
+        if compare(slice[i - 1], slice[i]) == Ordering::Equal {
+            slice[i] = !slice[i];
         }
     }
-    // One suffix ended: shorter one is smaller.
-    (n - a).cmp(&(n - b))
 }
 
-fn sssort(T: &[u8], PA: &[i32], slice: &mut [i32], depth: i32, n: i32) {
-    let depth = depth as usize;
-    let n = n as usize;
+/// Order the type B* suffixes whose substrings are equal, by prefix doubling (Larsson-Sadakane).
+///
+/// `ISA` maps a suffix to its rank, which is the index in `SA` of the last member of its group. A
+/// run of `len` sorted suffixes in `SA` is stored as `-len` at its start.
+fn trsort(SA: &mut [i32], ISA: &mut [i32]) {
+    let m = SA.len();
+    let mut depth = 1;
 
-    // Sort ranks by comparing suffixes T[PA[r] + depth .. n).
-    slice.sort_unstable_by(|&ra, &rb| {
-        let pa = PA[ra as usize] as usize + depth;
-        let pb = PA[rb as usize] as usize + depth;
-        cmp_suffix_from(T, pa, pb, n)
-    });
+    while SA[0] != -(m as i32) {
+        let mut sorted = 0;
+        let mut i = 0;
 
-    let mut s = 0usize;
-    while s < slice.len() {
-        let a_pos = PA[slice[s] as usize] as usize + depth;
-        let mut e = s + 1;
-        while e < slice.len() {
-            let b_pos = PA[slice[e] as usize] as usize + depth;
-            if cmp_suffix_from(T, a_pos, b_pos, n) != Ordering::Equal {
-                break;
+        while i < m {
+            if SA[i] < 0 {
+                let len = -SA[i] as usize;
+                sorted += len;
+                i += len;
+                continue;
             }
-            e += 1;
-        }
-        for v in slice[(s + 1)..e].iter_mut() {
-            if *v >= 0 {
-                *v = !*v;
+
+            if sorted > 0 {
+                SA[i - sorted] = -(sorted as i32);
+                sorted = 0;
+            }
+
+            let end = ISA[SA[i] as usize] as usize + 1;
+            let group = &mut SA[i..end];
+            let key = |r: i32| ISA[r as usize + depth];
+            group.sort_unstable_by_key(|&r| key(r));
+
+            // The keys can be ranks of this same group, so find all new groups before changing any.
+            for j in (1..group.len()).rev() {
+                if key(group[j - 1]) == key(group[j]) {
+                    group[j] = !group[j];
+                }
+            }
+
+            while i < end {
+                let start = i;
+                i += 1;
+                while i < end && SA[i] < 0 {
+                    SA[i] = !SA[i];
+                    i += 1;
+                }
+                for &r in &SA[start..i] {
+                    ISA[r as usize] = i as i32 - 1;
+                }
+                if i - start == 1 {
+                    SA[start] = -1;
+                    sorted += 1;
+                } else {
+                    if sorted > 0 {
+                        SA[start - sorted] = -(sorted as i32);
+                    }
+                    sorted = 0;
+                }
             }
         }
-        s = e;
+
+        if sorted > 0 {
+            SA[m - sorted] = -(sorted as i32);
+        }
+
+        depth *= 2;
     }
 }
 
@@ -346,5 +394,59 @@ mod test {
         let mut output = vec![0i32; input.len()];
 
         divsufsort(input, &mut output, false);
+    }
+
+    fn check(input: &[u8]) {
+        let mut output = vec![0i32; input.len()];
+        divsufsort(input, &mut output, false);
+
+        let mut expected: Vec<i32> = (0..input.len() as i32).collect();
+        expected.sort_by_key(|&i| &input[i as usize..]);
+        assert_eq!(output, expected, "{input:?}");
+    }
+
+    #[test]
+    fn all_short_inputs() {
+        for len in 3..=10 {
+            for mut code in 0..3u32.pow(len) {
+                let mut input = [0u8; 10];
+                for byte in &mut input[..len as usize] {
+                    *byte = (code % 3) as u8;
+                    code /= 3;
+                }
+                check(&input[..len as usize]);
+            }
+        }
+    }
+
+    #[test]
+    fn repetitive() {
+        let mut state = 1u32;
+        for period in 1..60 {
+            let mut unit = vec![0u8; period];
+            for byte in &mut unit {
+                state = state.wrapping_mul(1103515245).wrapping_add(12345);
+                *byte = (state >> 16) as u8 % 4;
+            }
+
+            let mut input: Vec<u8> = unit.iter().copied().cycle().take(700).collect();
+            check(&input);
+
+            input[350] = 5;
+            check(&input);
+        }
+    }
+
+    // Takes minutes when whole suffixes are compared.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn long_repeat() {
+        let input = b"ab".repeat(1 << 18);
+        let mut output = vec![0i32; input.len()];
+        divsufsort(&input, &mut output, false);
+
+        let n = input.len() as i32;
+        let expected = (0..n).step_by(2).rev().chain((1..n).step_by(2).rev());
+        assert!(output.into_iter().eq(expected));
     }
 }
